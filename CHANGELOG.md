@@ -9,7 +9,8 @@ Changelog
   for a STRING or BINARY argument, where `Message::get` replaces invalid UTF-8 with U+FFFD.
   Contributed by @spnngl in [#17](https://github.com/nbari/spop/pull/17).
 - `DecodeError` carries the status to answer a refused frame with in AGENT-DISCONNECT.
-  `SpopCodec::decode` errors keep kind `InvalidData` and their text, and now wrap it.
+  Refusals keep the `InvalidData` kind and their `Display` text. Their `Debug` output now
+  includes the structured error.
   `DecodeError::status` documents the mapping. Contributed by @spnngl in
   [#18](https://github.com/nbari/spop/pull/18).
 

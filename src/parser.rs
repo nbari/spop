@@ -219,9 +219,7 @@ pub(crate) fn parse_packet(
         //
         // The payload of NOTIFY frames is a LIST-OF-MESSAGES.
         FrameType::Notify => {
-            let mut parser = all_consuming(|i| parse_list_of_messages(i, frame_buf));
-
-            let (_, messages) = parser.parse(frame_payload).map_err(malformed)?;
+            let messages = parse_list_of_messages(frame_payload, frame_buf).map_err(malformed)?;
 
             let frame = NotifyFrame { metadata, messages };
 
@@ -316,7 +314,7 @@ fn parse_raw_string(input: &[u8]) -> IResult<&[u8], &[u8]> {
 fn parse_list_of_messages<'a>(
     input: &'a [u8],
     frame_buf: &[u8],
-) -> IResult<&'a [u8], Vec<Message>> {
+) -> Result<Vec<Message>, Err<Error<&'a [u8]>>> {
     let slicer = Slicer::new(frame_buf);
     let mut remaining = input;
     let mut messages = Vec::new();
@@ -346,11 +344,11 @@ fn parse_list_of_messages<'a>(
         // The usual single-message packet needs exactly one slot. Keep amortized growth
         // for batches, whose message count is not present on the wire.
         if remaining.is_empty() && messages.is_empty() {
-            return Ok((remaining, vec![message]));
+            return Ok(vec![message]);
         }
         messages.push(message);
     }
-    Ok((remaining, messages))
+    Ok(messages)
 }
 
 #[cfg(test)]

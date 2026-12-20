@@ -6,7 +6,7 @@
 
 Library for parsing HAProxy SPOP protocol messages.
 
-Add the 0.14 series to your project with `cargo add spop@0.14`.
+Add the 0.15 series to your project with `cargo add spop@0.15`.
 
 The protocol is described here: https://github.com/haproxy/haproxy/blob/master/doc/SPOE.txt
 
@@ -161,7 +161,7 @@ fn handle(message: &Message) {
 }
 ```
 
-In the 0.14 API, use `message.name()` and `message.args()` for the former public fields.
+Since 0.14, `message.name()` and `message.args()` provide access to the former public fields.
 Text and binary values borrow from the message. Retaining a message can keep an entire socket
 read allocation alive, including space for other frames. Use `into_owned()` for a value that
 will go into a cache or queue.

@@ -79,6 +79,7 @@ impl SpopCodec {
 /// kind [`io::ErrorKind::InvalidData`]. Borrow it with `err.get_ref()` then `downcast_ref`, or own
 /// it with `io::Error::downcast`. The codec leaves the frame in the buffer, so answer with
 /// AGENT-DISCONNECT carrying [`DecodeError::status`], then close the connection.
+/// I/O errors such as EOF with a partial frame carry no `DecodeError`.
 ///
 /// ```
 /// use bytes::BytesMut;
@@ -112,11 +113,11 @@ impl DecodeError {
     ///
     /// The status follows from what is wrong with the frame:
     ///
-    /// | Frame | Status | Reference at `HAProxy` 3.2.0 |
+    /// | Frame | Status | Related `HAProxy` 3.2.0 code or specification |
     /// | --- | --- | --- |
     /// | Length prefix above the codec's limit | [`StatusCode::BadFrameSize`] | `src/mux_spop.c:2132-2133` |
     /// | FIN flag unset | [`StatusCode::FragmentationNotSupported`] | `src/mux_spop.c:2148-2149`, `doc/SPOE.txt:718-721` |
-    /// | ABORT flag set | [`StatusCode::FragmentationNotSupported`] | `doc/SPOE.txt:723-724` |
+    /// | ABORT flag set | [`StatusCode::FragmentationNotSupported`] | spop policy for the flag defined at `doc/SPOE.txt:723-724` |
     /// | Reserved flag bits set | [`StatusCode::Invalid`] | `doc/SPOE.txt:1113` |
     /// | Unknown frame type | [`StatusCode::Invalid`] | `doc/SPOE.txt:778` |
     /// | AGENT-HELLO, AGENT-DISCONNECT or ACK received | [`StatusCode::Invalid`] | `src/mux_spop.c:2083-2084` |
@@ -127,8 +128,9 @@ impl DecodeError {
     ///
     /// The references describe analogous receive paths on the `HAProxy` side. Its SPOP health
     /// check looks for version, frame size and capabilities in AGENT-HELLO. spop applies that
-    /// missing-item order to HAPROXY-HELLO, and keeps its existing validation order when several
-    /// conditions are invalid. The codec leaves connection state and negotiation to the caller.
+    /// missing-item order to HAPROXY-HELLO and keeps its existing precedence for mixed failures.
+    /// It uses `FragmentationNotSupported` for missing FIN regardless of frame type. The mux's
+    /// handshake path treats an agent HELLO or DISCONNECT with missing FIN as `Invalid`.
     ///
     /// Reasons behind the less obvious rows:
     ///
@@ -137,7 +139,7 @@ impl DecodeError {
     ///   `BadFrameSize`. It keeps `TooBig` for a NOTIFY of its own that does not fit
     ///   (`src/mux_spop.c:3267`). The codec limit is not the negotiated value until
     ///   [`SpopCodec::set_max_frame_size`].
-    /// - **ABORT.** The protocol uses this flag to cancel processing (`doc/SPOE.txt:723–724`).
+    /// - **ABORT.** The protocol uses this flag to cancel processing (`doc/SPOE.txt:723-724`).
     ///   The 3.2 and 3.4 mux receive paths leave it unused. spop rejects it because it does not
     ///   support fragmented payloads.
     /// - **Reserved flag bits.** `HAProxy` ignores them. The codec refuses them, and `Invalid` is
