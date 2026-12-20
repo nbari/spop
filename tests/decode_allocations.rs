@@ -201,6 +201,7 @@ fn reading_every_field_has_a_fixed_allocation_budget() {
                     .args()
                     .inspect(|arg| {
                         std::hint::black_box(arg);
+                        std::hint::black_box(message.get_bytes(arg.0));
                     })
                     .count(),
                 count
@@ -367,6 +368,7 @@ fn lossy_and_empty_fields_survive_reuse_and_conversion() {
     assert_eq!(first.name(), "�");
     assert_eq!(second.name(), "");
     assert_eq!(second.get(""), Some(TypedDataRef::String("")));
+    assert_eq!(second.get_bytes(""), Some(&b""[..]));
     let value = first.get("").unwrap().into_owned();
     let retained = first.clone();
     drop(frame);
@@ -374,4 +376,6 @@ fn lossy_and_empty_fields_survive_reuse_and_conversion() {
     SpopCodec::default().decode(&mut src).unwrap().unwrap();
     assert_eq!(value, spop::TypedData::String("a�".into()));
     assert_eq!(retained.get("b"), Some(TypedDataRef::Binary(&[0xff, 0])));
+    assert_eq!(retained.get_bytes(""), Some(&[b'a', 0xff][..]));
+    assert_eq!(retained.get_bytes("b"), Some(&[0xff, 0][..]));
 }

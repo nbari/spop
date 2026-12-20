@@ -5,6 +5,8 @@ Changelog
 
 ### Added
 
+- `Message::get_bytes(name)` and `Message::get_bytes_at(index)` return the bytes `HAProxy` sent
+  for a STRING or BINARY argument, where `Message::get` replaces invalid UTF-8 with U+FFFD.
 - `DecodeError` carries the status to answer a refused frame with in AGENT-DISCONNECT.
   `SpopCodec::decode` errors keep kind `InvalidData` and their text, and now wrap it.
   `DecodeError::status` documents the mapping.

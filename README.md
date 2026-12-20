@@ -12,6 +12,9 @@ The protocol is described here: https://github.com/haproxy/haproxy/blob/master/d
 
 ## Development
 
+See the [contributor guide](AGENTS.md) for performance expectations, benchmark commands,
+and checks to run before opening a pull request.
+
 Install [Rust](https://www.rust-lang.org/tools/install). For the container-based HAProxy integration flow, also install [podman](https://podman.io). If you want to use the helper recipes, install [just](https://github.com/casey/just) too.
 
 ### Library checks
@@ -94,7 +97,7 @@ podman rm haproxy
 To send a request to the haproxy container, type:
 
 ```bash
-just test
+just smoke
 ```
 
 Or directly:
