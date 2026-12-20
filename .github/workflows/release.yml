@@ -172,6 +172,10 @@ jobs:
             echo '```'
           } > "$RUNNER_TEMP/notes.md"
 
+      # Confirm Trusted Publishing works before making the release and tag public.
+      - name: Verify crates.io publishing authorization
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+
       - name: Publish and verify the draft
         id: publish
         run: bash .github/scripts/github-release.sh
