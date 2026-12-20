@@ -10,7 +10,8 @@ use std::{fmt, iter::FusedIterator, slice};
 ///
 /// A decoded message keeps the frame it arrived in and points into it: its name, its argument
 /// names, valid STRING values and BINARY values are read from there. Invalid UTF-8 text
-/// needs a separate allocation for its replacement characters.
+/// needs a separate allocation for its replacement characters; [`Message::get_bytes`] still
+/// reads the original bytes.
 /// A message can keep the entire socket read allocation alive, including capacity shared with
 /// other frames. Use [`TypedDataRef::into_owned`] for individual values that outlive it.
 #[derive(Clone)]
@@ -64,6 +65,8 @@ impl Message {
     }
 
     /// Validate every text range against its final, immutable owner before exposing it.
+    ///
+    /// Called once, with the buffer the spans were sliced from.
     pub(crate) fn attach(&mut self, body: Bytes) {
         self.name.validate(&body);
         for arg in &mut self.args {
@@ -97,6 +100,9 @@ impl Message {
 
     /// Returns the value of the first argument named `name`.
     ///
+    /// A STRING that is not valid UTF-8 comes back with U+FFFD in place of each invalid sequence;
+    /// [`Message::get_bytes`] returns what was sent.
+    ///
     /// Messages carry at most 255 arguments (NB-ARGS is one byte), and usually a handful, so
     /// this is a linear scan.
     #[must_use]
@@ -104,6 +110,33 @@ impl Message {
         self.args()
             .find(|(arg_name, _)| *arg_name == name)
             .map(|(_, value)| value)
+    }
+
+    /// Returns the bytes `HAProxy` sent for the first argument named `name`, if a STRING or
+    /// BINARY.
+    ///
+    /// [`Message::get`] replaces invalid UTF-8 in a STRING with U+FFFD, which cannot be told
+    /// apart from a value that contained U+FFFD. Use this to inspect request data such as a URL,
+    /// a path or a header. The name is matched as in [`Message::get`], after replacement.
+    ///
+    /// Returns `None` if no argument has that name or the first one is a scalar (integer,
+    /// boolean, address or null). Reading does not allocate.
+    #[must_use]
+    pub fn get_bytes(&self, name: &str) -> Option<&[u8]> {
+        self.args
+            .iter()
+            .find(|arg| arg.name.resolve(&self.buf) == name)
+            .and_then(|arg| arg.bytes(&self.buf))
+    }
+
+    /// Returns the bytes `HAProxy` sent for the argument at `index`, if a STRING or BINARY.
+    ///
+    /// `index` counts in [`Message::args`] order, so it reaches unnamed arguments after the
+    /// first, which [`Message::get_bytes`] cannot. Returns `None` if `index` is out of range or
+    /// the argument is a scalar.
+    #[must_use]
+    pub fn get_bytes_at(&self, index: usize) -> Option<&[u8]> {
+        self.args.get(index).and_then(|arg| arg.bytes(&self.buf))
     }
 }
 
@@ -218,16 +251,34 @@ impl Span {
 pub(crate) enum Text {
     /// Relative to the body. Checked before the body is attached.
     Span(Span),
-    /// The input was not valid UTF-8.
-    Replaced(Box<str>),
+    /// The input was not valid UTF-8. `span` still locates the original bytes.
+    Replaced(Box<Replacement>),
+}
+
+/// Boxed so that `Text` stays three words.
+#[derive(Clone)]
+pub(crate) struct Replacement {
+    span: Span,
+    text: Box<str>,
 }
 
 impl Text {
     fn validate(&mut self, body: &[u8]) {
-        let Self::Span(span) = self else { return };
+        let Self::Span(span) = *self else { return };
         let bytes = span.slice(body);
         if std::str::from_utf8(bytes).is_err() {
-            *self = Self::Replaced(String::from_utf8_lossy(bytes).into());
+            *self = Self::Replaced(Box::new(Replacement {
+                span,
+                text: String::from_utf8_lossy(bytes).into(),
+            }));
+        }
+    }
+
+    /// The bytes as received, before any replacement.
+    fn bytes<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Span(span) => span.slice(buf),
+            Self::Replaced(replacement) => replacement.span.slice(buf),
         }
     }
 
@@ -236,7 +287,7 @@ impl Text {
             // SAFETY: Message::attach validates each range against this immutable Bytes
             // before installing it. An unattached message resolves spans against an empty slice.
             Self::Span(span) => unsafe { std::str::from_utf8_unchecked(span.slice(buf)) },
-            Self::Replaced(text) => text,
+            Self::Replaced(replacement) => &replacement.text,
         }
     }
 }
@@ -255,6 +306,15 @@ pub(crate) struct Arg {
 }
 
 impl Arg {
+    /// The payload as received, for a STRING or BINARY.
+    fn bytes<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> {
+        match &self.value {
+            Value::Scalar(_) => None,
+            Value::String(text) => Some(text.bytes(buf)),
+            Value::Binary(span) => Some(span.slice(buf)),
+        }
+    }
+
     fn resolve<'a>(&'a self, buf: &'a [u8]) -> (&'a str, TypedDataRef<'a>) {
         let value = match &self.value {
             Value::Scalar(value) => *value,
@@ -320,6 +380,89 @@ mod tests {
             message.args().collect::<Vec<_>>(),
             vec![("\u{FFFD}bad", TypedDataRef::String("ok"))]
         );
+    }
+
+    #[test]
+    fn get_bytes_returns_string_and_binary_payloads() {
+        let message = Message::new(
+            "check",
+            [
+                ("url", TypedData::String("/a?b=é".to_string())),
+                ("body", TypedData::Binary(vec![0, 159, 146, 150])),
+                ("empty", TypedData::String(String::new())),
+                ("dup", TypedData::Binary(vec![1])),
+                ("dup", TypedData::Binary(vec![2])),
+            ],
+        );
+
+        assert_eq!(message.get_bytes("url"), Some("/a?b=é".as_bytes()));
+        assert_eq!(message.get_bytes("body"), Some(&[0, 159, 146, 150][..]));
+        assert_eq!(message.get_bytes("empty"), Some(&[][..]));
+        assert_eq!(message.get_bytes("dup"), Some(&[1][..]));
+    }
+
+    #[test]
+    fn get_bytes_at_reads_unnamed_arguments_by_position() {
+        let message = Message::new(
+            "check",
+            [
+                ("n", TypedData::Int32(7)),
+                ("", TypedData::String("first".to_string())),
+                ("", TypedData::Binary(vec![0, 255])),
+                ("", TypedData::String("third".to_string())),
+            ],
+        );
+
+        assert_eq!(message.get_bytes(""), Some(&b"first"[..]));
+        assert_eq!(message.get_bytes_at(0), None);
+        assert_eq!(message.get_bytes_at(1), Some(&b"first"[..]));
+        assert_eq!(message.get_bytes_at(2), Some(&[0, 255][..]));
+        assert_eq!(message.get_bytes_at(3), Some(&b"third"[..]));
+        assert_eq!(message.get_bytes_at(4), None);
+    }
+
+    #[test]
+    fn get_bytes_is_none_for_scalars_and_missing_names() {
+        let message = Message::new(
+            "check",
+            [
+                ("ip", TypedData::IPv4(Ipv4Addr::new(192, 0, 2, 1))),
+                ("n", TypedData::Int32(7)),
+                ("nothing", TypedData::Null),
+                // A scalar shadows a later STRING of the same name, as it does for `get`.
+                ("mixed", TypedData::Bool(true)),
+                ("mixed", TypedData::String("text".to_string())),
+            ],
+        );
+
+        assert_eq!(message.get_bytes("ip"), None);
+        assert_eq!(message.get_bytes("n"), None);
+        assert_eq!(message.get_bytes("nothing"), None);
+        assert_eq!(message.get_bytes("mixed"), None);
+        assert_eq!(message.get_bytes("missing"), None);
+    }
+
+    #[test]
+    fn get_bytes_returns_the_original_of_a_replaced_string() {
+        // Values: invalid UTF-8, and a genuine U+FFFD that `get` cannot tell apart from it.
+        let buf = Bytes::from_static(b"bad/a\xffreal\xef\xbf\xbd");
+        let slicer = Slicer::new(&buf);
+        let slice = |range| buf.get(range).unwrap();
+        let mut message = Slicer::message(
+            slicer.text(slice(0..0)),
+            vec![
+                slicer.arg(slice(0..3), RawTypedData::String(slice(3..6))),
+                slicer.arg(slice(6..10), RawTypedData::String(slice(10..13))),
+            ],
+        );
+        message.attach(buf);
+
+        assert_eq!(message.get("bad"), Some(TypedDataRef::String("/a\u{FFFD}")));
+        assert_eq!(message.get_bytes("bad"), Some(&b"/a\xff"[..]));
+        assert_eq!(message.get("real"), Some(TypedDataRef::String("\u{FFFD}")));
+        assert_eq!(message.get_bytes("real"), Some(&b"\xef\xbf\xbd"[..]));
+        assert_eq!(message.get_bytes_at(0), Some(&b"/a\xff"[..]));
+        assert_eq!(message.get_bytes_at(1), Some(&b"\xef\xbf\xbd"[..]));
     }
 
     #[test]

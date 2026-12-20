@@ -3,6 +3,11 @@ Changelog
 
 ## Unreleased
 
+### Added
+
+- `Message::get_bytes(name)` and `Message::get_bytes_at(index)` return the bytes `HAProxy` sent
+  for a STRING or BINARY argument, where `Message::get` replaces invalid UTF-8 with U+FFFD.
+
 ## 0.14.0 - 2026-11-20
 
 ### Changed

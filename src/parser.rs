@@ -709,6 +709,44 @@ mod tests {
             message.get("bad\u{FFFD}"),
             Some(TypedDataRef::IPv4(Ipv4Addr::new(192, 0, 2, 1)))
         );
+        // The name matches after replacement; the value is a scalar, so it has no bytes.
+        assert_eq!(message.get_bytes("bad\u{FFFD}"), None);
+    }
+
+    /// `HAProxy` sends string samples (url, path, headers) as they came off the wire, so a STRING
+    /// can hold any bytes. `Message::get` replaces the invalid ones; `Message::get_bytes` must
+    /// return what was sent.
+    #[test]
+    fn test_parse_notify_non_utf8_string_value() {
+        #[rustfmt::skip]
+        let body: &[u8] = &[
+            0x03,                   // FRAME-TYPE: NOTIFY
+            0x00, 0x00, 0x00, 0x01, // FLAGS = FIN
+            0x01,                   // STREAM-ID = 1
+            0x01,                   // FRAME-ID = 1
+            0x04,                   // message name: "msg1"
+                0x6d, 0x73, 0x67, 0x31,
+            0x02,                   // NB-ARGS = 2
+            0x03,                   // arg name: "url"
+                0x75, 0x72, 0x6c,
+            0x08, 0x05,             // TYPE=STRING, 5 bytes: "/a\xff\xc3("
+                0x2f, 0x61, 0xff, 0xc3, 0x28,
+            0x04,                   // arg name: "path"
+                0x70, 0x61, 0x74, 0x68,
+            0x08, 0x02,             // TYPE=STRING, 2 bytes: "/a"
+                0x2f, 0x61,
+        ];
+
+        let message = single_message(&framed(body));
+        assert_eq!(
+            message.get("url"),
+            Some(TypedDataRef::String("/a\u{FFFD}\u{FFFD}("))
+        );
+        assert_eq!(
+            message.get_bytes("url"),
+            Some(&[0x2f, 0x61, 0xff, 0xc3, 0x28][..])
+        );
+        assert_eq!(message.get_bytes("path"), Some(&b"/a"[..]));
     }
 
     /// NB-ARGS is untrusted: claiming 255 arguments with none present must fail cleanly.
