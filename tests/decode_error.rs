@@ -291,3 +291,17 @@ fn a_valid_frame_still_decodes() {
         .expect("a valid HAPROXY-HELLO decodes");
     assert!(decoded.is_some());
 }
+
+#[test]
+fn partial_input_waits_until_eof_without_a_disconnect_status() {
+    let mut codec = SpopCodec::default();
+    let mut src = BytesMut::from(&[0, 0, 0, 7, 3][..]);
+    assert!(codec.decode(&mut src).unwrap().is_none());
+    let err = codec.decode_eof(&mut src).unwrap_err();
+    assert!(
+        err.get_ref()
+            .and_then(|err| err.downcast_ref::<DecodeError>())
+            .is_none()
+    );
+    assert_eq!(src.as_ref(), &[0, 0, 0, 7, 3]);
+}

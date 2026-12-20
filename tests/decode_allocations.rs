@@ -215,6 +215,48 @@ fn reading_every_field_has_a_fixed_allocation_budget() {
 }
 
 #[test]
+fn decoding_lossy_text_keeps_raw_access_allocation_free() {
+    let valid = notify_frame(&[("path", "/value")]);
+    let mut invalid = valid.clone();
+    *invalid.last_mut().unwrap() = 0xff;
+
+    let mut codec = SpopCodec::default();
+    let mut src = BytesMut::with_capacity(4096);
+    // Establish the same shared buffer state before measuring the two variants.
+    src.extend_from_slice(&valid);
+    drop(codec.decode(&mut src).unwrap().unwrap());
+    src.extend_from_slice(&valid);
+    let (frame, valid_calls) = allocations_during(|| codec.decode(&mut src).unwrap().unwrap());
+    drop(frame);
+
+    src.extend_from_slice(&invalid);
+    let buffer = src.as_ptr().addr()..src.as_ptr().addr() + src.len();
+    let (frame, invalid_calls) = allocations_during(|| codec.decode(&mut src).unwrap().unwrap());
+    // Lossy conversion can grow and shrink the replacement string. The boxed record adds one
+    // call and keeps the original span without growing every argument in the valid path.
+    assert!(
+        invalid_calls <= valid_calls + 4,
+        "{valid_calls} valid, {invalid_calls} lossy"
+    );
+    let FramePayload::ListOfMessages(messages) = frame.payload() else {
+        panic!("expected NOTIFY messages");
+    };
+    let message = messages.first().unwrap();
+    let ((named, positional, text), calls) = allocations_during(|| {
+        (
+            message.get_bytes("path"),
+            message.get_bytes_at(0),
+            message.get("path"),
+        )
+    });
+    assert_eq!(calls, 0);
+    assert_eq!(named, Some(&b"/valu\xff"[..]));
+    assert_eq!(positional, named);
+    assert_eq!(text, Some(TypedDataRef::String("/valu\u{fffd}")));
+    assert!(buffer.contains(&named.unwrap().as_ptr().addr()));
+}
+
+#[test]
 fn partial_and_coalesced_frames_preserve_boundaries() {
     let first = notify_frame(&[("path", "/café")]);
     let second = check_request_frame(2, "/two", 10);

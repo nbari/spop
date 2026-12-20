@@ -166,6 +166,10 @@ Text and binary values borrow from the message. Retaining a message can keep an 
 read allocation alive, including space for other frames. Use `into_owned()` for a value that
 will go into a cache or queue.
 
+Use `message.get_bytes("path")` when an agent needs the exact STRING or BINARY bytes HAProxy
+sent, including invalid UTF-8. Use `message.get_bytes_at(index)` for positional access in
+`args()` order. Both methods borrow from the message. Copy the slice if it needs to outlive it.
+
 In a connection handler, `frame.as_haproxy_hello()` borrows the parsed handshake for version and
 frame-size negotiation. For ACKs with a literal variable name and a scalar or static payload,
 `ack.set_var_static(VarScope::Transaction, "my_var", TypedDataRef::String("tequila"))` avoids

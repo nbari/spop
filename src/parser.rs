@@ -1,7 +1,7 @@
 use crate::MAX_FRAME_SIZE_LIMIT;
 use crate::{
     SpopFrame, StatusCode,
-    frame::{FrameFlags, FramePayload, FrameType, Message, Metadata, Slicer},
+    frame::{FlagError, FrameFlags, FramePayload, FrameType, Message, Metadata, Slicer},
     frames::haproxy_disconnect::{HaproxyDisconnect, HaproxyDisconnectFrame},
     frames::haproxy_hello::{HaproxyHello, HaproxyHelloFrame},
     frames::notify::NotifyFrame,
@@ -121,11 +121,11 @@ pub(crate) fn parse_packet(
     let (frame, flags_value) = be_u32(frame).map_err(malformed)?; // Read 4-byte flags
 
     // Convert the flags to a FrameFlags
-    let flags = FrameFlags::from_u32(flags_value).map_err(|kind| {
+    let flags = FrameFlags::validate(flags_value).map_err(|fault| {
         // Both faults are reported as `Alt`, see `Refusal`.
-        let status = match kind {
-            ErrorKind::Verify => StatusCode::FragmentationNotSupported,
-            _ => StatusCode::Invalid,
+        let status = match fault {
+            FlagError::MissingFin => StatusCode::FragmentationNotSupported,
+            FlagError::ReservedBits => StatusCode::Invalid,
         };
         Err::Error(Refusal::new(input, ErrorKind::Alt, status))
     })?;

@@ -10,8 +10,8 @@ use std::{fmt, iter::FusedIterator, slice};
 ///
 /// A decoded message keeps the frame it arrived in and points into it: its name, its argument
 /// names, valid STRING values and BINARY values are read from there. Invalid UTF-8 text
-/// needs a separate allocation for its replacement characters; [`Message::get_bytes`] still
-/// reads the original bytes.
+/// allocates replacement text and a record for its original byte range.
+/// [`Message::get_bytes`] borrows the original bytes from the frame.
 /// A message can keep the entire socket read allocation alive, including capacity shared with
 /// other frames. Use [`TypedDataRef::into_owned`] for individual values that outlive it.
 #[derive(Clone)]
@@ -107,9 +107,7 @@ impl Message {
     /// this is a linear scan.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<TypedDataRef<'_>> {
-        self.args()
-            .find(|(arg_name, _)| *arg_name == name)
-            .map(|(_, value)| value)
+        self.find_arg(name).map(|arg| arg.value(&self.buf))
     }
 
     /// Returns the bytes `HAProxy` sent for the first argument named `name`, if a STRING or
@@ -120,23 +118,26 @@ impl Message {
     /// a path or a header. The name is matched as in [`Message::get`], after replacement.
     ///
     /// Returns `None` if no argument has that name or the first one is a scalar (integer,
-    /// boolean, address or null). Reading does not allocate.
+    /// boolean, address or null). The linear lookup borrows from the message without allocating.
     #[must_use]
     pub fn get_bytes(&self, name: &str) -> Option<&[u8]> {
-        self.args
-            .iter()
-            .find(|arg| arg.name.resolve(&self.buf) == name)
-            .and_then(|arg| arg.bytes(&self.buf))
+        self.find_arg(name).and_then(|arg| arg.bytes(&self.buf))
     }
 
     /// Returns the bytes `HAProxy` sent for the argument at `index`, if a STRING or BINARY.
     ///
     /// `index` counts in [`Message::args`] order, so it reaches unnamed arguments after the
     /// first, which [`Message::get_bytes`] cannot. Returns `None` if `index` is out of range or
-    /// the argument is a scalar.
+    /// the argument is a scalar. Access by position is constant time and does not allocate.
     #[must_use]
     pub fn get_bytes_at(&self, index: usize) -> Option<&[u8]> {
         self.args.get(index).and_then(|arg| arg.bytes(&self.buf))
+    }
+
+    fn find_arg(&self, name: &str) -> Option<&Arg> {
+        self.args
+            .iter()
+            .find(|arg| arg.name.resolve(&self.buf) == name)
     }
 }
 
@@ -264,13 +265,10 @@ pub(crate) struct Replacement {
 
 impl Text {
     fn validate(&mut self, body: &[u8]) {
-        let Self::Span(span) = *self else { return };
+        let Self::Span(span) = self else { return };
         let bytes = span.slice(body);
         if std::str::from_utf8(bytes).is_err() {
-            *self = Self::Replaced(Box::new(Replacement {
-                span,
-                text: String::from_utf8_lossy(bytes).into(),
-            }));
+            *self = lossy_text(*span, bytes);
         }
     }
 
@@ -290,6 +288,14 @@ impl Text {
             Self::Replaced(replacement) => &replacement.text,
         }
     }
+}
+
+#[cold]
+fn lossy_text(span: Span, bytes: &[u8]) -> Text {
+    Text::Replaced(Box::new(Replacement {
+        span,
+        text: String::from_utf8_lossy(bytes).into(),
+    }))
 }
 
 #[derive(Clone)]
@@ -316,12 +322,15 @@ impl Arg {
     }
 
     fn resolve<'a>(&'a self, buf: &'a [u8]) -> (&'a str, TypedDataRef<'a>) {
-        let value = match &self.value {
+        (self.name.resolve(buf), self.value(buf))
+    }
+
+    fn value<'a>(&'a self, buf: &'a [u8]) -> TypedDataRef<'a> {
+        match &self.value {
             Value::Scalar(value) => *value,
             Value::String(text) => TypedDataRef::String(text.resolve(buf)),
             Value::Binary(span) => TypedDataRef::Binary(span.slice(buf)),
-        };
-        (self.name.resolve(buf), value)
+        }
     }
 }
 

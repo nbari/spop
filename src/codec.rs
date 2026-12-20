@@ -125,8 +125,10 @@ impl DecodeError {
     /// | HAPROXY-HELLO without `capabilities` | [`StatusCode::NoCapabilities`] | `src/tcpcheck.c:922-933` |
     /// | Any other malformed frame | [`StatusCode::Invalid`] | `src/mux_spop.c:1676`, `:1686`, `:1696`, `:1713`, `:2275` |
     ///
-    /// The three HAPROXY-HELLO rows cite the `HAProxy` health check of an SPOP agent, which reads
-    /// an AGENT-HELLO and checks the items in this order.
+    /// The references describe analogous receive paths on the `HAProxy` side. Its SPOP health
+    /// check looks for version, frame size and capabilities in AGENT-HELLO. spop applies that
+    /// missing-item order to HAPROXY-HELLO, and keeps its existing validation order when several
+    /// conditions are invalid. The codec leaves connection state and negotiation to the caller.
     ///
     /// Reasons behind the less obvious rows:
     ///
@@ -135,9 +137,9 @@ impl DecodeError {
     ///   `BadFrameSize`. It keeps `TooBig` for a NOTIFY of its own that does not fit
     ///   (`src/mux_spop.c:3267`). The codec limit is not the negotiated value until
     ///   [`SpopCodec::set_max_frame_size`].
-    /// - **ABORT.** The flag cancels a fragmented payload (`doc/SPOE.txt:331`) and fragmentation
-    ///   is gone. `HAProxy` never sets or reads it: `SPOP_FRM_FL_ABRT` is defined at
-    ///   `include/haproxy/spoe-t.h:50` and used nowhere.
+    /// - **ABORT.** The protocol uses this flag to cancel processing (`doc/SPOE.txt:723–724`).
+    ///   The 3.2 and 3.4 mux receive paths leave it unused. spop rejects it because it does not
+    ///   support fragmented payloads.
     /// - **Reserved flag bits.** `HAProxy` ignores them. The codec refuses them, and `Invalid` is
     ///   the status `HAProxy` gives a frame header that fails its other sanity checks
     ///   (`src/mux_spop.c:2155`, `:2161`).

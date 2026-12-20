@@ -74,6 +74,10 @@ harness = false
 name = "roundtrip"
 harness = false
 
+[[bench]]
+name = "receive"
+harness = false
+
 [[example]]
 name = "agent_socket"
 path = "examples/agent_socket.rs"

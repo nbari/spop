@@ -7,9 +7,15 @@ Changelog
 
 - `Message::get_bytes(name)` and `Message::get_bytes_at(index)` return the bytes `HAProxy` sent
   for a STRING or BINARY argument, where `Message::get` replaces invalid UTF-8 with U+FFFD.
+  Contributed by @spnngl in [#17](https://github.com/nbari/spop/pull/17).
 - `DecodeError` carries the status to answer a refused frame with in AGENT-DISCONNECT.
   `SpopCodec::decode` errors keep kind `InvalidData` and their text, and now wrap it.
-  `DecodeError::status` documents the mapping.
+  `DecodeError::status` documents the mapping. Contributed by @spnngl in
+  [#18](https://github.com/nbari/spop/pull/18).
+
+### Changed
+
+- Named message lookups resolve the value only after finding the first matching argument.
 
 ## 0.14.0 - 2026-11-20
 
