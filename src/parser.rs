@@ -1,6 +1,6 @@
 use crate::MAX_FRAME_SIZE_LIMIT;
 use crate::{
-    SpopFrame,
+    SpopFrame, StatusCode,
     frame::{FrameFlags, FramePayload, FrameType, Message, Metadata, Slicer},
     frames::haproxy_disconnect::{HaproxyDisconnect, HaproxyDisconnectFrame},
     frames::haproxy_hello::{HaproxyHello, HaproxyHelloFrame},
@@ -44,7 +44,8 @@ pub fn parse_frame_with_limit(
     input: &[u8],
     max_frame_size: u32,
 ) -> IResult<&[u8], Box<dyn SpopFrame>> {
-    let (remaining, parsed) = parse_packet(input, max_frame_size)?;
+    let (remaining, parsed) =
+        parse_packet(input, max_frame_size).map_err(|e| e.map(|refusal| refusal.error))?;
     let frame = match parsed {
         ParsedFrame::Control(frame) => frame,
         ParsedFrame::Notify(frame) => {
@@ -60,14 +61,49 @@ pub(crate) enum ParsedFrame {
     Notify(NotifyFrame),
 }
 
+/// A refused packet: the nom error that `parse_frame` and the codec's message report, and the
+/// status an agent answers with. The nom kinds are shared between causes that need different
+/// statuses (`Alt` covers a missing FIN, reserved flag bits and an unknown frame type), so the
+/// status cannot be derived from the kind.
+pub(crate) struct Refusal<'a> {
+    pub(crate) error: Error<&'a [u8]>,
+    pub(crate) status: StatusCode,
+}
+
+impl<'a> Refusal<'a> {
+    const fn new(input: &'a [u8], code: ErrorKind, status: StatusCode) -> Self {
+        Self {
+            error: Error { input, code },
+            status,
+        }
+    }
+}
+
+/// Tags an error from a payload or varint parser. Such parsers only fail on a malformed frame.
+fn malformed(err: Err<Error<&[u8]>>) -> Err<Refusal<'_>> {
+    err.map(|error| Refusal {
+        error,
+        status: StatusCode::Invalid,
+    })
+}
+
 /// Parse one complete packet before consuming any input. Whole-frame errors refer to the
 /// original input after the prefix. Payload parsers can only see the declared body.
-pub(crate) fn parse_packet(input: &[u8], limit: u32) -> IResult<&[u8], ParsedFrame> {
-    let (input, length) = be_u32_streaming(input)?;
+///
+/// The status of each refusal is documented on [`crate::codec::DecodeError::status`].
+pub(crate) fn parse_packet(
+    input: &[u8],
+    limit: u32,
+) -> Result<(&[u8], ParsedFrame), Err<Refusal<'_>>> {
+    let (input, length) = be_u32_streaming(input).map_err(malformed)?;
     if length > limit {
-        return Err(Err::Failure(Error::new(input, ErrorKind::TooLarge)));
+        return Err(Err::Failure(Refusal::new(
+            input,
+            ErrorKind::TooLarge,
+            StatusCode::BadFrameSize,
+        )));
     }
-    let (remaining, frame) = take_body(input, length)?;
+    let (remaining, frame) = take_body(input, length).map_err(malformed)?;
     let frame_buf = frame;
 
     //A frame always starts with its type, on one byte, followed by metadata containing flags, on 4
@@ -75,25 +111,35 @@ pub(crate) fn parse_packet(input: &[u8], limit: u32) -> IResult<&[u8], ParsedFra
     //identifier inside the stream:
     //
     // FRAME       : <FRAME-TYPE:1 byte> <METADATA> <FRAME-PAYLOAD>
-    let (frame, frame_type_byte) = be_u8(frame)?; // Read 1-byte frame type
+    let (frame, frame_type_byte) = be_u8(frame).map_err(malformed)?; // Read 1-byte frame type
 
     // Convert the byte to a FrameType
     let frame_type = FrameType::from_u8(frame_type_byte)
-        .map_err(|_| Err::Error(Error::new(input, ErrorKind::Alt)))?;
+        .map_err(|_| Err::Error(Refusal::new(input, ErrorKind::Alt, StatusCode::Invalid)))?;
 
     // METADATA    : <FLAGS:4 bytes> <STREAM-ID:varint> <FRAME-ID:varint>
-    let (frame, flags_value) = be_u32(frame)?; // Read 4-byte flags
+    let (frame, flags_value) = be_u32(frame).map_err(malformed)?; // Read 4-byte flags
 
     // Convert the flags to a FrameFlags
-    let flags = FrameFlags::from_u32(flags_value)
-        .map_err(|_| Err::Error(Error::new(input, ErrorKind::Alt)))?;
+    let flags = FrameFlags::from_u32(flags_value).map_err(|kind| {
+        // Both faults are reported as `Alt`, see `Refusal`.
+        let status = match kind {
+            ErrorKind::Verify => StatusCode::FragmentationNotSupported,
+            _ => StatusCode::Invalid,
+        };
+        Err::Error(Refusal::new(input, ErrorKind::Alt, status))
+    })?;
 
     if flags.is_abort() {
-        return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+        return Err(Err::Failure(Refusal::new(
+            input,
+            ErrorKind::Verify,
+            StatusCode::FragmentationNotSupported,
+        )));
     }
 
-    let (frame, stream_id) = decode_varint(frame)?;
-    let (frame, frame_id) = decode_varint(frame)?;
+    let (frame, stream_id) = decode_varint(frame).map_err(malformed)?;
+    let (frame, frame_id) = decode_varint(frame).map_err(malformed)?;
 
     // Create the metadata structure
     let metadata = Metadata {
@@ -129,11 +175,11 @@ pub(crate) fn parse_packet(input: &[u8], limit: u32) -> IResult<&[u8], ParsedFra
         FrameType::HaproxyHello => {
             let mut parser = all_consuming(parse_key_value_pairs);
 
-            let (_, payload) = parser.parse(frame_payload)?;
+            let (_, payload) = parser.parse(frame_payload).map_err(malformed)?;
 
             // check mandatory items
-            let hello = HaproxyHello::try_from(payload)
-                .map_err(|_| nom::Err::Error(Error::new(input, ErrorKind::Tag)))?;
+            let hello = HaproxyHello::from_payload(payload)
+                .map_err(|e| Err::Error(Refusal::new(input, ErrorKind::Tag, e.status())))?;
 
             let frame = HaproxyHelloFrame {
                 metadata,
@@ -152,11 +198,12 @@ pub(crate) fn parse_packet(input: &[u8], limit: u32) -> IResult<&[u8], ParsedFra
         FrameType::HaproxyDisconnect => {
             let mut parser = all_consuming(parse_key_value_pairs);
 
-            let (_, payload) = parser.parse(frame_payload)?;
+            let (_, payload) = parser.parse(frame_payload).map_err(malformed)?;
 
             // check mandatory items
-            let disconnect = HaproxyDisconnect::try_from(payload)
-                .map_err(|_| nom::Err::Error(Error::new(input, ErrorKind::Tag)))?;
+            let disconnect = HaproxyDisconnect::try_from(payload).map_err(|_| {
+                Err::Error(Refusal::new(input, ErrorKind::Tag, StatusCode::Invalid))
+            })?;
 
             let frame = HaproxyDisconnectFrame {
                 metadata,
@@ -174,16 +221,19 @@ pub(crate) fn parse_packet(input: &[u8], limit: u32) -> IResult<&[u8], ParsedFra
         FrameType::Notify => {
             let mut parser = all_consuming(|i| parse_list_of_messages(i, frame_buf));
 
-            let (_, messages) = parser.parse(frame_payload)?;
+            let (_, messages) = parser.parse(frame_payload).map_err(malformed)?;
 
             let frame = NotifyFrame { metadata, messages };
 
             Ok((remaining, ParsedFrame::Notify(frame)))
         }
 
-        // Unknown frames may be silently skipped or trigger an error, depending on the
-        // implementation.
-        _ => Err(nom::Err::Failure(Error::new(input, ErrorKind::NoneOf))),
+        // AGENT-HELLO, AGENT-DISCONNECT and ACK are sent by an agent, never to one.
+        _ => Err(Err::Failure(Refusal::new(
+            input,
+            ErrorKind::NoneOf,
+            StatusCode::Invalid,
+        ))),
     }
 }
 
