@@ -202,7 +202,8 @@ impl FrameFlags {
     ///
     /// # Errors
     ///
-    /// Returns an error if the flags are invalid according to the SPOP protocol.
+    /// Returns [`ErrorKind::Verify`] when the FIN flag is unset, and [`ErrorKind::Alt`] when a
+    /// reserved bit is set. FIN is checked first.
     pub const fn from_u32(value: u32) -> Result<Self, ErrorKind> {
         // Ensure FIN is always set (per protocol spec)
         if value & 0x0000_0001 == 0 {

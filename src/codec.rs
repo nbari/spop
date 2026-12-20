@@ -1,5 +1,5 @@
 use crate::{
-    MAX_FRAME_SIZE_LIMIT, SpopFrame,
+    MAX_FRAME_SIZE_LIMIT, SpopFrame, StatusCode,
     parser::{ParsedFrame, parse_packet},
 };
 use bytes::{Buf, BufMut, BytesMut};
@@ -73,6 +73,90 @@ impl SpopCodec {
     }
 }
 
+/// A frame the codec refused, with the status to answer it with.
+///
+/// [`SpopCodec::decode`](Decoder::decode) reports it as the inner error of an [`io::Error`] of
+/// kind [`io::ErrorKind::InvalidData`]. Borrow it with `err.get_ref()` then `downcast_ref`, or own
+/// it with `io::Error::downcast`. The codec leaves the frame in the buffer, so answer with
+/// AGENT-DISCONNECT carrying [`DecodeError::status`], then close the connection.
+///
+/// ```
+/// use bytes::BytesMut;
+/// use spop::{DecodeError, SpopCodec, StatusCode};
+/// use tokio_util::codec::Decoder;
+///
+/// // A NOTIFY with the FIN flag unset.
+/// let mut src = BytesMut::from(&[0, 0, 0, 7, 3, 0, 0, 0, 0, 1, 1][..]);
+/// let err = SpopCodec::default().decode(&mut src).expect_err("FIN is unset");
+///
+/// let refusal = err
+///     .get_ref()
+///     .and_then(|e| e.downcast_ref::<DecodeError>())
+///     .expect("the codec refused the frame");
+/// assert_eq!(refusal.status(), StatusCode::FragmentationNotSupported);
+/// assert_eq!(err.to_string(), "Failed to parse frame: Alt at byte 4");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+// Capitalised and carrying the position: scripts parse this text, so it is kept as it was before
+// the type existed.
+#[error("Failed to parse frame: {kind:?} at byte {offset}")]
+pub struct DecodeError {
+    status: StatusCode,
+    /// The nom kind of the failure, kept for the text. [`DecodeError::status`] tells causes apart.
+    kind: ErrorKind,
+    offset: usize,
+}
+
+impl DecodeError {
+    /// The status to send in AGENT-DISCONNECT.
+    ///
+    /// The status follows from what is wrong with the frame:
+    ///
+    /// | Frame | Status | Reference at `HAProxy` 3.2.0 |
+    /// | --- | --- | --- |
+    /// | Length prefix above the codec's limit | [`StatusCode::BadFrameSize`] | `src/mux_spop.c:2132-2133` |
+    /// | FIN flag unset | [`StatusCode::FragmentationNotSupported`] | `src/mux_spop.c:2148-2149`, `doc/SPOE.txt:718-721` |
+    /// | ABORT flag set | [`StatusCode::FragmentationNotSupported`] | `doc/SPOE.txt:723-724` |
+    /// | Reserved flag bits set | [`StatusCode::Invalid`] | `doc/SPOE.txt:1113` |
+    /// | Unknown frame type | [`StatusCode::Invalid`] | `doc/SPOE.txt:778` |
+    /// | AGENT-HELLO, AGENT-DISCONNECT or ACK received | [`StatusCode::Invalid`] | `src/mux_spop.c:2083-2084` |
+    /// | HAPROXY-HELLO without `supported-versions` | [`StatusCode::NoVersion`] | `src/tcpcheck.c:922-933` |
+    /// | HAPROXY-HELLO without `max-frame-size` | [`StatusCode::NoFrameSize`] | `src/tcpcheck.c:922-933` |
+    /// | HAPROXY-HELLO without `capabilities` | [`StatusCode::NoCapabilities`] | `src/tcpcheck.c:922-933` |
+    /// | Any other malformed frame | [`StatusCode::Invalid`] | `src/mux_spop.c:1676`, `:1686`, `:1696`, `:1713`, `:2275` |
+    ///
+    /// The three HAPROXY-HELLO rows cite the `HAProxy` health check of an SPOP agent, which reads
+    /// an AGENT-HELLO and checks the items in this order.
+    ///
+    /// Reasons behind the less obvious rows:
+    ///
+    /// - **Length prefix.** The specification table (`doc/SPOE.txt:1112`) and `HAProxy` up to 3.0
+    ///   (`src/flt_spoe.c:1164-1165`) answer [`StatusCode::TooBig`]; `HAProxy` from 3.1 answers
+    ///   `BadFrameSize`. It keeps `TooBig` for a NOTIFY of its own that does not fit
+    ///   (`src/mux_spop.c:3267`). The codec limit is not the negotiated value until
+    ///   [`SpopCodec::set_max_frame_size`].
+    /// - **ABORT.** The flag cancels a fragmented payload (`doc/SPOE.txt:331`) and fragmentation
+    ///   is gone. `HAProxy` never sets or reads it: `SPOP_FRM_FL_ABRT` is defined at
+    ///   `include/haproxy/spoe-t.h:50` and used nowhere.
+    /// - **Reserved flag bits.** `HAProxy` ignores them. The codec refuses them, and `Invalid` is
+    ///   the status `HAProxy` gives a frame header that fails its other sanity checks
+    ///   (`src/mux_spop.c:2155`, `:2161`).
+    /// - **Unknown frame type.** `HAProxy` drops the frame silently (`src/mux_spop.c:2232-2237`),
+    ///   as the specification allows. The codec refuses it instead.
+    /// - **HAPROXY-HELLO item of the wrong type, or a version that does not parse.** The item is
+    ///   present, so this is `Invalid`, as in `src/mux_spop.c:1686`, `:1696` and `:1713`.
+    ///
+    /// Negotiation is not decoding. A version the agent cannot speak
+    /// ([`StatusCode::BadVersion`]) or a `max-frame-size` below the minimum
+    /// ([`StatusCode::BadFrameSize`]) decodes fine; see
+    /// [`HaproxyHello::negotiate_version`](crate::frames::HaproxyHello::negotiate_version) and
+    /// [`HaproxyHello::negotiate_max_frame_size`](crate::frames::HaproxyHello::negotiate_max_frame_size).
+    #[must_use]
+    pub const fn status(&self) -> StatusCode {
+        self.status
+    }
+}
+
 impl Decoder for SpopCodec {
     type Item = Box<dyn SpopFrame>;
     type Error = io::Error;
@@ -81,9 +165,16 @@ impl Decoder for SpopCodec {
         let (remaining, parsed) = match parse_packet(src, self.max_frame_size) {
             Ok(packet) => packet,
             Err(nom::Err::Incomplete(_)) => return Ok(None),
-            Err(nom::Err::Error(e) | nom::Err::Failure(e)) => {
-                let offset = e.input.as_ptr().addr() - src.as_ptr().addr();
-                return Err(frame_error(e.code, offset));
+            Err(nom::Err::Error(refusal) | nom::Err::Failure(refusal)) => {
+                let offset = refusal.error.input.as_ptr().addr() - src.as_ptr().addr();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    DecodeError {
+                        status: refusal.status,
+                        kind: refusal.error.code,
+                        offset,
+                    },
+                ));
             }
         };
         let consumed = src.len() - remaining.len();
@@ -100,13 +191,6 @@ impl Decoder for SpopCodec {
         };
         Ok(Some(frame))
     }
-}
-
-fn frame_error(kind: ErrorKind, offset: usize) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("Failed to parse frame: {kind:?} at byte {offset}"),
-    )
 }
 
 impl Encoder<Box<dyn SpopFrame>> for SpopCodec {

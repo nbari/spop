@@ -1,6 +1,14 @@
 Changelog
 =========
 
+## Unreleased
+
+### Added
+
+- `DecodeError` carries the status to answer a refused frame with in AGENT-DISCONNECT.
+  `SpopCodec::decode` errors keep kind `InvalidData` and their text, and now wrap it.
+  `DecodeError::status` documents the mapping.
+
 ## 0.14.0 - 2026-11-20
 
 ### Changed

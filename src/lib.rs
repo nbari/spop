@@ -25,7 +25,7 @@ pub mod varint;
 pub use self::varint::{decode_varint, encode_varint_into, varint_len};
 
 pub mod codec;
-pub use self::codec::SpopCodec;
+pub use self::codec::{DecodeError, SpopCodec};
 
 pub use semver::Version;
 

@@ -173,80 +173,128 @@ impl SpopFrame for HaproxyHelloFrame {
     }
 }
 
+/// Whether a mandatory HAPROXY-HELLO item is absent or present with the wrong shape.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ItemFault {
+    Missing,
+    WrongType,
+}
+
+/// Why a HAPROXY-HELLO payload was refused.
+///
+/// The messages are the `String` errors of [`TryFrom<FramePayload>`] for [`HaproxyHello`], which
+/// callers may match on, so they stay as they were. [`HelloError::status`] tells which status
+/// the agent answers with, as `SpopCodec` reports it in `DecodeError::status`.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HelloError {
+    #[error("Missing or invalid supported_versions")]
+    Versions(ItemFault),
+    #[error("Invalid version '{version}': {reason}")]
+    VersionSyntax {
+        version: String,
+        reason: semver::Error,
+    },
+    #[error("Missing or invalid max_frame_size")]
+    MaxFrameSize(ItemFault),
+    #[error("Missing or invalid capabilities")]
+    Capabilities(ItemFault),
+    #[error("Invalid FramePayload type, expected KVList.")]
+    NotKvList,
+}
+
+impl HelloError {
+    /// An absent item has its own status; anything else is a malformed frame.
+    pub(crate) const fn status(&self) -> StatusCode {
+        match self {
+            Self::Versions(ItemFault::Missing) => StatusCode::NoVersion,
+            Self::MaxFrameSize(ItemFault::Missing) => StatusCode::NoFrameSize,
+            Self::Capabilities(ItemFault::Missing) => StatusCode::NoCapabilities,
+            Self::Versions(ItemFault::WrongType)
+            | Self::VersionSyntax { .. }
+            | Self::MaxFrameSize(ItemFault::WrongType)
+            | Self::Capabilities(ItemFault::WrongType)
+            | Self::NotKvList => StatusCode::Invalid,
+        }
+    }
+}
+
+impl HaproxyHello {
+    /// Checks the mandatory items and builds the typed HELLO.
+    ///
+    /// Items are checked in a fixed order: versions, max-frame-size, capabilities. A version
+    /// string that does not parse is reported last, after the other items.
+    pub(crate) fn from_payload(payload: FramePayload<'_>) -> Result<Self, HelloError> {
+        let FramePayload::KVList(kv_list) = payload else {
+            return Err(HelloError::NotKvList);
+        };
+
+        let supported_versions = match kv_list.get("supported-versions") {
+            None => return Err(HelloError::Versions(ItemFault::Missing)),
+            Some(TypedData::String(v)) => v
+                .split(',')
+                .map(|s| {
+                    let trimmed = s.trim();
+                    let padded = if trimmed.matches('.').count() == 1 {
+                        format!("{trimmed}.0")
+                    } else {
+                        trimmed.to_string()
+                    };
+                    Version::parse(&padded).map_err(|reason| HelloError::VersionSyntax {
+                        version: trimmed.to_string(),
+                        reason,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>(),
+            Some(_) => return Err(HelloError::Versions(ItemFault::WrongType)),
+        };
+
+        let max_frame_size = match kv_list.get("max-frame-size") {
+            None => return Err(HelloError::MaxFrameSize(ItemFault::Missing)),
+            Some(TypedData::UInt32(val)) => *val,
+            Some(_) => return Err(HelloError::MaxFrameSize(ItemFault::WrongType)),
+        };
+
+        let capabilities = match kv_list.get("capabilities") {
+            None => return Err(HelloError::Capabilities(ItemFault::Missing)),
+            Some(TypedData::String(v)) => v
+                .split(',')
+                .map(str::trim)
+                .filter_map(|s| FrameCapabilities::from_str(s).ok())
+                .collect::<Vec<FrameCapabilities>>(),
+            Some(_) => return Err(HelloError::Capabilities(ItemFault::WrongType)),
+        };
+
+        let healthcheck = kv_list.get("healthcheck").and_then(|v| {
+            if let TypedData::Bool(val) = v {
+                Some(*val)
+            } else {
+                None
+            }
+        });
+
+        let engine_id = kv_list.get("engine-id").and_then(|v| {
+            if let TypedData::String(val) = v {
+                Some(val.clone())
+            } else {
+                None
+            }
+        });
+
+        Ok(Self {
+            supported_versions: supported_versions?,
+            max_frame_size,
+            capabilities,
+            healthcheck,
+            engine_id,
+        })
+    }
+}
+
 impl TryFrom<FramePayload<'_>> for HaproxyHello {
     type Error = String;
 
     fn try_from(payload: FramePayload) -> Result<Self, Self::Error> {
-        // Ensure that the payload is a KVList
-        if let FramePayload::KVList(kv_list) = payload {
-            let supported_versions = kv_list
-                .get("supported-versions")
-                .and_then(|v| match v {
-                    TypedData::String(v) => Some(
-                        v.split(',')
-                            .map(|s| {
-                                let trimmed = s.trim();
-                                let padded = if trimmed.matches('.').count() == 1 {
-                                    format!("{trimmed}.0")
-                                } else {
-                                    trimmed.to_string()
-                                };
-                                Version::parse(&padded)
-                                    .map_err(|e| format!("Invalid version '{trimmed}': {e}"))
-                            })
-                            .collect::<Result<Vec<_>, _>>(),
-                    ),
-                    _ => None,
-                })
-                .ok_or_else(|| "Missing or invalid supported_versions".to_string())?;
-
-            let max_frame_size = kv_list
-                .get("max-frame-size")
-                .and_then(|v| match v {
-                    TypedData::UInt32(val) => Some(*val),
-                    _ => None,
-                })
-                .ok_or_else(|| "Missing or invalid max_frame_size".to_string())?;
-
-            let capabilities = kv_list
-                .get("capabilities")
-                .and_then(|v| match v {
-                    TypedData::String(v) => Some(
-                        v.split(',')
-                            .map(str::trim)
-                            .filter_map(|s| FrameCapabilities::from_str(s).ok())
-                            .collect::<Vec<FrameCapabilities>>(),
-                    ),
-                    _ => None,
-                })
-                .ok_or_else(|| "Missing or invalid capabilities".to_string())?;
-
-            let healthcheck = kv_list.get("healthcheck").and_then(|v| {
-                if let TypedData::Bool(val) = v {
-                    Some(*val)
-                } else {
-                    None
-                }
-            });
-
-            let engine_id = kv_list.get("engine-id").and_then(|v| {
-                if let TypedData::String(val) = v {
-                    Some(val.clone())
-                } else {
-                    None
-                }
-            });
-
-            Ok(Self {
-                supported_versions: supported_versions?,
-                max_frame_size,
-                capabilities,
-                healthcheck,
-                engine_id,
-            })
-        } else {
-            Err("Invalid FramePayload type, expected KVList.".to_string())
-        }
+        Self::from_payload(payload).map_err(|e| e.to_string())
     }
 }
 
@@ -326,5 +374,105 @@ mod tests {
         );
         assert_eq!(haproxy_hello.healthcheck, Some(true));
         assert_eq!(haproxy_hello.engine_id, Some("engine-123".to_string()));
+    }
+
+    /// Mandatory items, each valid, with `(name, value)` replacing or (for `None`) removing one.
+    fn hello_items(change: Option<(&str, Option<TypedData>)>) -> FramePayload<'static> {
+        let mut kv_list = HashMap::from([
+            (
+                "supported-versions".to_string(),
+                TypedData::String("2.0".to_string()),
+            ),
+            ("max-frame-size".to_string(), TypedData::UInt32(1024)),
+            (
+                "capabilities".to_string(),
+                TypedData::String("pipelining".to_string()),
+            ),
+        ]);
+        match change {
+            Some((name, Some(value))) => {
+                kv_list.insert(name.to_string(), value);
+            }
+            Some((name, None)) => {
+                kv_list.remove(name);
+            }
+            None => {}
+        }
+        FramePayload::KVList(kv_list)
+    }
+
+    fn error_of(payload: FramePayload<'_>) -> String {
+        HaproxyHello::try_from(payload).unwrap_err()
+    }
+
+    #[test]
+    fn try_from_reports_the_error_strings_callers_match_on() {
+        assert_eq!(
+            error_of(FramePayload::ListOfMessages(&[])),
+            "Invalid FramePayload type, expected KVList."
+        );
+
+        // Missing and of the wrong type give the same text.
+        for change in [
+            ("supported-versions", None),
+            ("supported-versions", Some(TypedData::UInt32(2))),
+        ] {
+            assert_eq!(
+                error_of(hello_items(Some(change))),
+                "Missing or invalid supported_versions"
+            );
+        }
+        for change in [
+            ("max-frame-size", None),
+            (
+                "max-frame-size",
+                Some(TypedData::String("1024".to_string())),
+            ),
+        ] {
+            assert_eq!(
+                error_of(hello_items(Some(change))),
+                "Missing or invalid max_frame_size"
+            );
+        }
+        for change in [
+            ("capabilities", None),
+            ("capabilities", Some(TypedData::UInt32(1))),
+        ] {
+            assert_eq!(
+                error_of(hello_items(Some(change))),
+                "Missing or invalid capabilities"
+            );
+        }
+
+        let reason = Version::parse("two").unwrap_err();
+        assert_eq!(
+            error_of(hello_items(Some((
+                "supported-versions",
+                Some(TypedData::String("two".to_string()))
+            )))),
+            format!("Invalid version 'two': {reason}")
+        );
+    }
+
+    #[test]
+    fn try_from_reports_an_unparsable_version_last() {
+        let FramePayload::KVList(mut kv_list) = hello_items(Some((
+            "supported-versions",
+            Some(TypedData::String("two".to_string())),
+        ))) else {
+            unreachable!("hello_items builds a KVList");
+        };
+
+        kv_list.remove("capabilities");
+        assert_eq!(
+            error_of(FramePayload::KVList(kv_list.clone())),
+            "Missing or invalid capabilities"
+        );
+
+        kv_list.insert("max-frame-size".to_string(), TypedData::Bool(true));
+        assert_eq!(
+            error_of(FramePayload::KVList(kv_list)),
+            "Missing or invalid max_frame_size"
+        );
     }
 }
