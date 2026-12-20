@@ -1,0 +1,249 @@
+---
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full SHA of the tested develop commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  PACKAGE: spop
+
+jobs:
+  guard:
+    name: Release guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      rust: ${{ steps.check.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the candidate and resolve its Rust toolchain
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/develop || "$GITHUB_SHA" != "$EXPECTED_SHA" ||
+                "$(git rev-parse HEAD)" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Dispatch on develop with the expected commit SHA."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor origin/main "$GITHUB_SHA"; then
+            echo "::error::Develop must contain main before releasing."
+            exit 1
+          fi
+          bash .github/scripts/ci-ok-status.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA" sandbox
+          bash .github/scripts/ci-ok-status.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          rustup toolchain install stable --profile minimal
+          rust="$(rustc +stable --version | awk '{print $2}')"
+          [[ "$rust" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="$(cargo +"$rust" metadata --locked --no-deps --format-version 1 |
+            jq -er --arg name "$PACKAGE" '.packages[] | select(.name == $name) | .version')"
+          bash .github/scripts/check-release-version.sh "$version"
+          bash .github/scripts/changelog.sh notes "$version" >/dev/null
+          printf 'version=%s\nrust=%s\n' "$version" "$rust" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Package the source and crate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: guard
+    env:
+      VERSION: ${{ needs.guard.outputs.version }}
+      RUST: ${{ needs.guard.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Verify and package the crate
+        run: |
+          rustup toolchain install "$RUST" --profile minimal
+          cargo +"$RUST" package --locked
+          cargo +"$RUST" publish --locked --dry-run --no-verify
+
+      - name: Prepare archives and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          archive="$PACKAGE-$VERSION-source"
+          git archive --format=tar.gz --prefix="$archive/" -o "dist/$archive.tar.gz" "$GITHUB_SHA"
+          git archive --format=zip --prefix="$archive/" -o "dist/$archive.zip" "$GITHUB_SHA"
+          cp "target/package/$PACKAGE-$VERSION.crate" dist/
+          cd dist
+          sha256sum -- "$archive.tar.gz" > "$archive.tar.gz.sha256"
+          sha256sum -- "$archive.zip" > "$archive.zip.sha256"
+          sha256sum -- * > SHA256SUMS
+
+      - name: Upload release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    name: Publish the verified GitHub release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [guard, build]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      crate_checksum: ${{ steps.publish.outputs.crate_checksum }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.guard.outputs.version }}
+      RUST: ${{ needs.guard.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-files
+          path: dist
+
+      - name: Verify the release file set and checksums
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          archive="$PACKAGE-$VERSION-source"
+          files=("$PACKAGE-$VERSION.crate" "$archive.tar.gz" "$archive.zip"
+                 "$archive.tar.gz.sha256" "$archive.zip.sha256")
+          expected="$(printf '%s\n' SHA256SUMS "${files[@]}" | LC_ALL=C sort)"
+          actual="$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          [[ "$actual" == "$expected" ]] || { echo "::error::Unexpected release file set."; exit 1; }
+          sha256sum -- "${files[@]}" | LC_ALL=C sort | diff - <(LC_ALL=C sort SHA256SUMS)
+          diff "$archive.tar.gz.sha256" <(sha256sum -- "$archive.tar.gz")
+          diff "$archive.zip.sha256" <(sha256sum -- "$archive.zip")
+
+      - name: Attest release files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: dist/*
+
+      - name: Write release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          changes="$(bash .github/scripts/changelog.sh notes "$VERSION")"
+          previous="$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*' --exclude "$VERSION" "$GITHUB_SHA" 2>/dev/null || true)"
+          {
+            printf '%s\n\n' "$changes"
+            if [[ -n "$previous" ]]; then
+              printf '[Compare with %s](https://github.com/%s/compare/%s...%s)\n\n' "$previous" "$GITHUB_REPOSITORY" "$previous" "$VERSION"
+            fi
+            printf "Built from \`%s\` with Rust %s.\n\n" "$GITHUB_SHA" "$RUST"
+            echo '## Verify a download'
+            echo
+            echo '```sh'
+            echo 'sha256sum --check --ignore-missing SHA256SUMS'
+            echo "gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml"
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+
+      - name: Publish and verify the draft
+        id: publish
+        run: bash .github/scripts/github-release.sh
+
+  publish:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [guard, release]
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.guard.outputs.version }}
+      RUST: ${{ needs.guard.outputs.rust }}
+      CRATE_CHECKSUM: ${{ needs.release.outputs.crate_checksum }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check whether the verified crate is already published
+        id: exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CRATE_CHECKSUM" =~ ^[0-9a-f]{64}$ ]]
+          held="$(bash .github/scripts/crates-io-checksum.sh "$PACKAGE" "$VERSION")"
+          case "$held" in
+            "$CRATE_CHECKSUM")
+              echo "$PACKAGE $VERSION already has the verified checksum."
+              echo 'published=true' >> "$GITHUB_OUTPUT"
+              ;;
+            absent) ;;
+            *) echo "::error::crates.io already holds $PACKAGE $VERSION with different bytes."; exit 1 ;;
+          esac
+
+      - name: Reproduce the verified crate
+        if: steps.exists.outputs.published != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST" --profile minimal
+          cargo +"$RUST" package --locked --no-verify
+          printf '%s  %s\n' "$CRATE_CHECKSUM" "target/package/$PACKAGE-$VERSION.crate" | sha256sum --check
+
+      - name: Get a crates.io token
+        if: steps.exists.outputs.published != 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+
+      - name: Publish
+        if: steps.exists.outputs.published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo +"$RUST" publish --locked --no-verify
+
+      - name: Verify the published checksum
+        if: steps.exists.outputs.published != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in {1..10}; do
+            if held="$(bash .github/scripts/crates-io-checksum.sh "$PACKAGE" "$VERSION")" && [[ "$held" != absent ]]; then
+              [[ "$held" == "$CRATE_CHECKSUM" ]] || {
+                echo "::error::crates.io holds $PACKAGE $VERSION with different bytes."
+                exit 1
+              }
+              echo "Verified the crates.io checksum for $PACKAGE $VERSION."
+              exit 0
+            fi
+            if (( attempt < 10 )); then sleep 6; fi
+          done
+          echo "::error::The crates.io checksum is unavailable. Rerun this job to verify the upload."
+          exit 1

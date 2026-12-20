@@ -6,6 +6,23 @@ SOCKET_DIR := "${PWD}/spoa_agent"
 default: clippy
   @just --list
 
+import '.justfiles/release.just'
+
+export RELEASE_BUMP_BRANCH := 'sandbox'
+export RELEASE_BUMP_FILES := 'CHANGELOG.md'
+
+_release-bump-metadata version:
+    @bash .github/scripts/changelog.sh release {{quote(version)}}
+
+# Publish the tested develop commit and fast-forward main
+release expected_sha='':
+    @bash .github/scripts/release-develop.sh {{quote(expected_sha)}}
+
+# Exercise release recovery in disposable repositories
+test-release:
+    bash scripts/test-release-bump.sh
+    bash scripts/test-release-develop.sh
+
 # Run HAProxy container with port 5000 exposed
 #
 # "--security-opt label=disable" is needed where SELinux is enforcing: agent_socket creates
@@ -40,7 +57,7 @@ logs:
     podman logs -f {{CONTAINER_NAME}}
 
 # Test the HAProxy response
-test:
+smoke:
     curl -v http://0:5000 -H "CF-IPCountry: xx"
 
 # Run the three example agents against a real HAProxy container and check their replies. CI runs
@@ -55,14 +72,17 @@ integration HAPROXY_VERSION='latest':
 shell:
     podman exec -it {{CONTAINER_NAME}} bash
 
+# Run the local checks used before and after a version bump
+test: clippy
+
 clippy: fmt cargo-test
-  cargo clippy --all-targets --all-features
+  cargo clippy --locked --all-targets --all-features
 
 fmt:
   cargo fmt --all -- --check
 
 cargo-test:
-  cargo test --all -- --test-threads=1
+  cargo test --locked --all -- --test-threads=1
 
 # Run the example
 agent_socket:

@@ -2,12 +2,6 @@
 name: Test
 
 on:
-  workflow_call:
-    inputs:
-      branch:
-        required: true
-        type: string
-        default: develop
   push:
     branches:
       - '*'
@@ -40,7 +34,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features
+        run: cargo clippy --locked --all-targets --all-features
 
   check:
     name: Check
@@ -65,7 +59,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Check
-        run: cargo check
+        run: cargo check --locked
 
   docs:
     name: Docs
@@ -77,7 +71,7 @@ jobs:
       # Catches broken intra-doc links, which `warnings = "deny"` turns into errors. A crate that
       # fails this still publishes, but lands on docs.rs with no documentation at all.
       - name: Doc
-        run: cargo doc --no-deps --all-features
+        run: cargo doc --locked --no-deps --all-features
 
   test:
     name: Test
@@ -99,7 +93,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: test
-        run: cargo test
+        run: cargo test --locked
 
   # End-to-end against the real thing: the three example agents behind the official HAProxy image,
   # driven by haproxy.cfg and spoe-test.conf. Unit tests only prove the crate agrees with its own
@@ -139,12 +133,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
       - name: Run 32-bit tests
         run: |
-          export CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER="$(dirname "$(rustc --print target-libdir)")/bin/rust-lld"
-          cargo test --target i686-unknown-linux-musl --lib --tests
-          cargo test --release --target i686-unknown-linux-musl --lib --tests
+          CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER="$(dirname "$(rustc --print target-libdir)")/bin/rust-lld"
+          export CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER
+          cargo test --locked --target i686-unknown-linux-musl --lib --tests
+          cargo test --locked --release --target i686-unknown-linux-musl --lib --tests
 
-  passed:
-    name: CI passed
+  ci_ok:
+    name: CI OK
     runs-on: ubuntu-latest
     if: always()
     needs: [format, lint, check, docs, test, test32, integration]
@@ -153,3 +148,15 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+
+  # Keep protected branches mergeable until both require CI OK in GitHub.
+  passed:
+    name: CI passed
+    runs-on: ubuntu-latest
+    if: always()
+    needs: ci_ok
+    steps:
+      - name: Report the aggregate result under the existing required check name
+        env:
+          RESULT: ${{ needs.ci_ok.result }}
+        run: test "$RESULT" = success

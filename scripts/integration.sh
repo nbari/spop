@@ -76,7 +76,7 @@ wait_for() {
     fail "timed out waiting for ${what}"
 }
 
-cargo build --examples
+cargo build --locked --examples
 
 mkdir -p spoa_agent
 chmod 777 spoa_agent
